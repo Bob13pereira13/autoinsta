@@ -1,25 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/db/client";
-import { effectiveAccountLimit, getDefaultAccountLimit } from "@/lib/account-limit";
 import { getBaseUrl, isUnifiedLogin, requireMetaAppId, requireSecret } from "@/lib/env";
-import { canConnectInstagramAccount } from "@/lib/instagram-accounts";
+import {
+  connectableWorkspaceLimit,
+  connectInstagramAccounts,
+  connectionFailureCode,
+  type MetaGrant,
+} from "@/lib/instagram/connect-accounts";
+import { pendingConnectionCookie, sealPendingConnection } from "@/lib/instagram/pending-connection";
 import {
   getAssignedInstagramAccounts,
   getLongLivedToken,
   getUnifiedTokenInfo,
-  getUserInfo,
-  NoInstagramAccountError,
   type UnifiedTokenInfo,
 } from "@/lib/meta/client";
-import {
-  encryptToken,
-  exchangeCodeForToken,
-  verifyOAuthState,
-} from "@/lib/meta/oauth";
+import { exchangeCodeForToken, verifyOAuthState } from "@/lib/meta/oauth";
 import { missingPermissions } from "@/lib/meta/permissions";
-import { MissingPermissionError, requiring } from "@/lib/meta/permission-errors";
-import { subscribeAndCheckWebhooks } from "@/lib/instagram/webhook-check";
+import { requiring } from "@/lib/meta/permission-errors";
 import { canManageWorkspace } from "@/lib/workspace-access";
 
 /**
@@ -36,6 +34,9 @@ import { canManageWorkspace } from "@/lib/workspace-access";
  *   already_connected   the account belongs to another workspace
  *   failed              anything else (the detail goes to the admin's Diagnostics)
  *   connected           done (&webhooks=off if Meta refused the notifications)
+ * A Unified login that granted several accounts goes to
+ * /accounts/connect/select instead, where the person picks which ones to
+ * connect (app/api/instagram/connect/select ends with the same codes).
  */
 export async function GET(request: NextRequest) {
   const baseUrl = getBaseUrl();
@@ -75,14 +76,10 @@ async function handleCallback(request: NextRequest, baseUrl: string, back: (quer
 
   // Only ACTIVE clients connect accounts, up to the limit in effect (the
   // client's own or the platform default; null = no limit).
-  const workspace = await prisma.workspace.findUnique({
-    where: { id: state.workspaceId },
-    select: { status: true, instagramAccountLimit: true },
-  });
-  if (!workspace || workspace.status !== "ACTIVE") {
+  const accountLimit = await connectableWorkspaceLimit(state.workspaceId);
+  if (accountLimit === false) {
     return back("instagram=forbidden");
   }
-  const accountLimit = effectiveAccountLimit(workspace.instagramAccountLimit, await getDefaultAccountLimit());
 
   try {
     const redirectUri = `${baseUrl}/api/instagram/callback`;
@@ -92,150 +89,66 @@ async function handleCallback(request: NextRequest, baseUrl: string, back: (quer
       redirectUri
     );
 
-    let accessToken: string;
-    let tokenExpiresAt: Date | null;
-    let accountIds: (string | undefined)[];
-    let metaLoginUserId: string | null = null;
-    if (unifiedLogin) {
-      // The code already yields the final token. Its lifetime comes from the
-      // login configuration, so read it rather than assume one; failing to
-      // read it only costs the expiry date shown in Settings.
-      accessToken = codeToken;
-      let tokenInfo: UnifiedTokenInfo | null = null;
-      let tokenInfoFailure: string | null = null;
-      try {
-        tokenInfo = await getUnifiedTokenInfo(accessToken, requireMetaAppId(), requireSecret("FACEBOOK_APP_SECRET"));
-      } catch (detailsError) {
-        console.warn("[Instagram Callback] Token details unknown:", detailsError);
-        tokenInfoFailure = detailsError instanceof Error ? detailsError.message.slice(0, 300) : "Unknown error";
-      }
-      // What Meta says about the token, for the admin's Diagnostics. Nothing is
-      // decided on its `scopes`: a system user token can leave out a
-      // permission that works (business_management). The calls below are the test.
-      await recordTokenReport(state.workspaceId, tokenInfo, tokenInfoFailure);
-      tokenExpiresAt = tokenInfo?.expiresAt ?? null;
-      metaLoginUserId = tokenInfo?.userId ?? null;
-      // One Unified login can grant several Instagram accounts; connect each.
-      // Empty list → no_account; refused for lack of permission → missing_permissions.
-      accountIds = (await requiring("business_management", () => getAssignedInstagramAccounts(accessToken))).map(
-        (account) => account.id
-      );
-    } else {
+    if (!unifiedLogin) {
       // Instagram Login, unchanged: swap for a 60-day token, one account (me).
       const longLived = await getLongLivedToken(codeToken);
-      accessToken = longLived.accessToken;
-      tokenExpiresAt = new Date(Date.now() + longLived.expiresIn * 1000);
-      accountIds = [undefined];
+      const grant: MetaGrant = {
+        accessToken: longLived.accessToken,
+        unifiedLogin,
+        tokenExpiresAt: new Date(Date.now() + longLived.expiresIn * 1000),
+        metaLoginUserId: null,
+      };
+      return back(await connectInstagramAccounts(state.workspaceId, accountLimit, grant, [undefined]));
     }
 
-    const auth = { accessToken, unifiedLogin };
-    const metaLogin = unifiedLogin ? "UNIFIED" : "INSTAGRAM";
-    const encryptedToken = encryptToken(accessToken);
-    let connected = 0;
-    let webhooksOff = false;
-    // A new account beyond the client's limit is skipped (reconnecting one
-    // it already has is always allowed).
-    let limited = false;
-
-    for (const accountId of accountIds) {
-      const userInfo = await requiring(unifiedLogin ? "instagram_basic" : "instagram_business_basic", () => getUserInfo(auth, accountId));
-      // Webhooks and the messaging API key off the professional account ID
-      // (user_id), not the app-scoped `id`. Store user_id so comment webhooks
-      // can be matched back to this account. Fall back to id if user_id is
-      // ever absent.
-      const instagramId = userInfo.user_id ?? userInfo.id;
-      const connection = await canConnectInstagramAccount({
-        workspaceId: state.workspaceId,
-        instagramId,
-      });
-      if (!connection.allowed) continue;
-      const alreadyHere = await prisma.instagramAccount.count({ where: { instagramId, workspaceId: state.workspaceId } });
-      if (!alreadyHere && accountLimit !== null) {
-        const current = await prisma.instagramAccount.count({ where: { workspaceId: state.workspaceId } });
-        if (current >= accountLimit) {
-          limited = true;
-          continue;
-        }
-      }
-
-      // Turn notifications on, ask Meta what it confirms for the account and
-      // record both in the admin's Diagnostics (lib/instagram/webhook-check.ts).
-      // Without the subscription Meta sends no comments or messages, so the
-      // Accounts tab also shows it on the account.
-      const check = await subscribeAndCheckWebhooks({ instagramId, username: userInfo.username, auth, workspaceId: state.workspaceId });
-      const webhookSubscribed = check.subscribed === true;
-      if (!webhookSubscribed) webhooksOff = true;
-
-      const data = {
-        username: userInfo.username,
-        name: userInfo.name,
-        accessToken: encryptedToken,
-        tokenExpiresAt,
-        tokenInvalidAt: null,
-        webhookSubscribed,
-        // Reconnecting an Instagram Login account through Unified login (or
-        // back) moves it to the new token's host.
-        metaLogin,
-        // Kept for Meta's data deletion / deauthorize callbacks, which may
-        // identify the user by another id than the professional account id.
-        instagramScopedId: userInfo.id === instagramId ? null : userInfo.id,
-        metaLoginUserId,
-      } as const;
-      const existing = await prisma.instagramAccount.findUnique({ where: { instagramId } });
-      if (existing) {
-        const updated = await prisma.instagramAccount.updateMany({
-          where: { id: existing.id, workspaceId: state.workspaceId, provider: 'META' }, data,
-        });
-        if (!updated.count) continue;
-      } else {
-        await prisma.instagramAccount.create({ data: { ...data, workspaceId: state.workspaceId, instagramId, provider: 'META' } });
-      }
-      connected++;
+    // The code already yields the final token. Its lifetime comes from the
+    // login configuration, so read it rather than assume one; failing to
+    // read it only costs the expiry date shown in Settings.
+    const accessToken = codeToken;
+    let tokenInfo: UnifiedTokenInfo | null = null;
+    let tokenInfoFailure: string | null = null;
+    try {
+      tokenInfo = await getUnifiedTokenInfo(accessToken, requireMetaAppId(), requireSecret("FACEBOOK_APP_SECRET"));
+    } catch (detailsError) {
+      console.warn("[Instagram Callback] Token details unknown:", detailsError);
+      tokenInfoFailure = detailsError instanceof Error ? detailsError.message.slice(0, 300) : "Unknown error";
+    }
+    // What Meta says about the token, for the admin's Diagnostics. Nothing is
+    // decided on its `scopes`: a system user token can leave out a
+    // permission that works (business_management). The calls below are the test.
+    await recordTokenReport(state.workspaceId, tokenInfo, tokenInfoFailure);
+    const grant: MetaGrant = {
+      accessToken,
+      unifiedLogin,
+      tokenExpiresAt: tokenInfo?.expiresAt ?? null,
+      metaLoginUserId: tokenInfo?.userId ?? null,
+    };
+    // Every account assigned to the client business's system user: the ones
+    // ticked in this login, but also any granted before (or under "all
+    // current and future accounts"). Empty list → no_account; refused for
+    // lack of permission → missing_permissions.
+    const accounts = await requiring("business_management", () => getAssignedInstagramAccounts(accessToken));
+    if (accounts.length === 1) {
+      return back(await connectInstagramAccounts(state.workspaceId, accountLimit, grant, [accounts[0].id]));
     }
 
-    if (limited) {
-      return back(`instagram=limit&max=${accountLimit}&connected=${connected}`);
-    }
-    if (!connected) {
-      return back("instagram=already_connected");
-    }
-
-    return back(webhooksOff ? "instagram=connected&webhooks=off" : "instagram=connected");
-  } catch (err) {
-    if (err instanceof NoInstagramAccountError) return back("instagram=no_account");
-    if (err instanceof MissingPermissionError) {
-      // Meta's own answer to an essential call: the Accounts tab names the
-      // permission; Meta's text goes to the admin's Diagnostics.
-      await prisma.operationalEvent
-        .create({
-          data: {
-            source: "SYSTEM",
-            level: "ERROR",
-            workspaceId: state.workspaceId,
-            message: `Instagram connection refused by Meta: missing ${err.permission}`,
-            payload: { permission: err.permission, reason: err.metaError.message.slice(0, 300) },
-          },
-        })
-        .catch(() => {});
-      return back(`instagram=missing_permissions&missing=${encodeURIComponent(err.permission)}`);
-    }
-    const message = err instanceof Error ? err.message : "Unknown error";
-    console.error("[Instagram Callback] Error:", err);
-    // The detail is for the operator (admin Diagnostics), not for the screen:
-    // the person sees what to do next, never Meta's raw error.
-    await prisma.operationalEvent
-      .create({
-        data: {
-          source: "SYSTEM",
-          level: "ERROR",
+    // Several accounts: the person picks which ones to connect, so an
+    // account nobody chose is never connected (lib/instagram/pending-connection.ts).
+    const response = NextResponse.redirect(`${baseUrl}/accounts/connect/select`);
+    response.cookies.set(
+      ...pendingConnectionCookie(
+        sealPendingConnection({
           workspaceId: state.workspaceId,
-          message: "Instagram connection failed",
-          payload: { reason: message },
-        },
-      })
-      .catch(() => {});
-
-    return back("instagram=failed");
+          userId: session.user.id,
+          accessToken,
+          tokenExpiresAt: grant.tokenExpiresAt?.getTime() ?? null,
+          metaLoginUserId: grant.metaLoginUserId,
+        })
+      )
+    );
+    return response;
+  } catch (err) {
+    return back(await connectionFailureCode(state.workspaceId, err));
   }
 }
 
