@@ -29,9 +29,11 @@ vi.mock("@/lib/meta/oauth", () => ({
   verifyOAuthState: () => ({ workspaceId: "workspace", ts: Date.now() }),
   exchangeCodeForToken: mockExchange,
   encryptToken: (value: string) => `enc:${value}`,
+  decryptToken: (value: string) => value.replace(/^enc:/, ""),
 }));
 
 import { GET } from "../app/api/instagram/callback/route";
+import { openPendingConnection, PENDING_CONNECTION_COOKIE } from "@/lib/instagram/pending-connection";
 
 const fetchMock = vi.fn();
 function respond(body: unknown) {
@@ -100,17 +102,14 @@ describe("Instagram OAuth callback", () => {
     });
   });
 
-  it("connects every account a Unified login granted, on graph.facebook.com", async () => {
+  it("connects the one account a Unified login granted at once, on graph.facebook.com", async () => {
     vi.stubEnv("META_LOGIN_CONFIG_ID", "config");
     vi.stubEnv("META_APP_ID", "app");
     vi.stubEnv("FACEBOOK_APP_SECRET", "secret");
     mockExchange.mockResolvedValue({ accessToken: "suat", userId: "" });
     respond({ data: { expires_at: 0, user_id: "122000000000001" } });
-    respond({ data: [{ id: "ig1" }, { id: "ig2" }] });
+    respond({ data: [{ id: "ig1" }] });
     respond({ id: "ig1", username: "one" });
-    respond({ success: true });
-    respond(CONFIRMED);
-    respond({ id: "ig2", username: "two" });
     respond({ success: true });
     respond(CONFIRMED);
 
@@ -128,12 +127,11 @@ describe("Instagram OAuth callback", () => {
     expect(urls()[3]).toMatch(/\/ig1\/subscribed_apps$/);
     // Then Meta is asked what it confirms for the account.
     expect(urls()[4]).toMatch(/\/ig1\/subscribed_apps\?access_token=suat$/);
-    expect(urls()[5]).toContain("/ig2?");
-    expect(mockPrisma.instagramAccount.create).toHaveBeenCalledTimes(2);
+    expect(mockPrisma.instagramAccount.create).toHaveBeenCalledTimes(1);
     expect(mockPrisma.instagramAccount.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
-        instagramId: "ig2",
-        username: "two",
+        instagramId: "ig1",
+        username: "one",
         accessToken: "enc:suat",
         metaLogin: "UNIFIED",
         // A token that never expires stores no expiry.
@@ -144,6 +142,35 @@ describe("Instagram OAuth callback", () => {
         instagramScopedId: null,
         tokenInvalidAt: null,
       }),
+    });
+    expect(response.cookies.get(PENDING_CONNECTION_COOKIE)).toBeUndefined();
+  });
+
+  it("several accounts in a Unified login: connects none and asks which ones (Meta's list can hold more than was ticked)", async () => {
+    vi.stubEnv("META_LOGIN_CONFIG_ID", "config");
+    vi.stubEnv("META_APP_ID", "app");
+    vi.stubEnv("FACEBOOK_APP_SECRET", "secret");
+    mockExchange.mockResolvedValue({ accessToken: "suat", userId: "" });
+    respond({ data: { expires_at: 1_900_000_000, user_id: "122000000000001" } });
+    respond({ data: [{ id: "ig1" }, { id: "ig2" }, { id: "ig3" }] });
+
+    const response = await callback();
+
+    expect(response.headers.get("location")).toBe("https://app.test/accounts/connect/select");
+    // Only debug_token and the list: no account read, subscribed or saved.
+    expect(urls()).toHaveLength(2);
+    expect(mockPrisma.instagramAccount.create).not.toHaveBeenCalled();
+    expect(mockPrisma.instagramAccount.updateMany).not.toHaveBeenCalled();
+    const cookie = response.cookies.get(PENDING_CONNECTION_COOKIE);
+    expect(cookie).toMatchObject({ httpOnly: true, sameSite: "lax", path: "/", maxAge: 900 });
+    // The whole login goes through encryptToken (AES-GCM in the app; a marker here).
+    expect(Buffer.from(cookie?.value ?? "", "base64url").toString("utf8")).toMatch(/^enc:/);
+    expect(openPendingConnection(cookie?.value)).toMatchObject({
+      workspaceId: "workspace",
+      userId: "user",
+      accessToken: "suat",
+      tokenExpiresAt: 1_900_000_000 * 1000,
+      metaLoginUserId: "122000000000001",
     });
   });
 
@@ -407,34 +434,6 @@ describe("Instagram OAuth callback", () => {
       expect(mockPrisma.instagramAccount.create).not.toHaveBeenCalled();
       // The webhook subscription for the refused account is never made.
       expect(urls().some((url) => url.includes("/ig_new/subscribed_apps"))).toBe(false);
-    });
-
-    it("connects up to the limit and reports the rest", async () => {
-      mockPrisma.workspace.findUnique.mockResolvedValue({ status: "ACTIVE", instagramAccountLimit: 2 });
-      workspaceAccounts = ["ig_existing"];
-      unified(["ig_a", "ig_b"]);
-      const response = await callback();
-      expect(response.headers.get("location")).toBe("https://app.test/accounts?instagram=limit&max=2&connected=1");
-      expect(workspaceAccounts).toEqual(["ig_existing", "ig_a"]);
-    });
-
-    it("without a limit (follows a 'no limit' default) connects every account granted at once", async () => {
-      mockPrisma.workspace.findUnique.mockResolvedValue({ status: "ACTIVE", instagramAccountLimit: null });
-      workspaceAccounts = ["ig_existing"];
-      unified(["ig_a", "ig_b", "ig_c"]);
-      const response = await callback();
-      expect(response.headers.get("location")).toBe("https://app.test/accounts?instagram=connected");
-      expect(workspaceAccounts).toEqual(["ig_existing", "ig_a", "ig_b", "ig_c"]);
-    });
-
-    it("a numeric platform default blocks a client that follows the default", async () => {
-      mockPrisma.workspace.findUnique.mockResolvedValue({ status: "ACTIVE", instagramAccountLimit: null });
-      mockPrisma.platformSettings.findUnique.mockResolvedValue({ defaultInstagramAccountLimit: 2 });
-      workspaceAccounts = ["ig_existing"];
-      unified(["ig_a", "ig_b"]);
-      const response = await callback();
-      expect(response.headers.get("location")).toBe("https://app.test/accounts?instagram=limit&max=2&connected=1");
-      expect(workspaceAccounts).toEqual(["ig_existing", "ig_a"]);
     });
 
     it("the client's own limit wins over the platform default (both ways)", async () => {

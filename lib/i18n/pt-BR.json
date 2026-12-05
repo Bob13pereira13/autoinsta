@@ -998,5 +998,12 @@
   "Last {count} received": "Últimas {count} recebidas",
   "accepted": "aceita",
   "discarded": "descartada",
-  "once, last {date}": "1 vez, em {date}"
+  "once, last {date}": "1 vez, em {date}",
+  "Choose the Instagram accounts to connect": "Escolha as contas do Instagram que vão ser conectadas",
+  "Meta gave access to more than one Instagram account. Only the accounts you tick here are connected.": "A Meta liberou acesso a mais de uma conta do Instagram. Só as contas que você marcar aqui são conectadas.",
+  "Tick at least one account to connect.": "Marque pelo menos uma conta para conectar.",
+  "Your plan allows {max} Instagram accounts, and {count} are connected.": "Seu plano permite {max} contas do Instagram, e {count} estão conectadas.",
+  "Already connected here. Keep it ticked to renew its access.": "Já conectada aqui. Deixe marcada para renovar o acesso.",
+  "Connected to another workspace. Disconnect it there first.": "Conectada a outro espaço de trabalho. Desconecte-a lá primeiro.",
+  "Connect selected accounts": "Conectar as contas marcadas"
 }
