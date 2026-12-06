@@ -503,6 +503,17 @@ model WebhookEvent {
   @@index([status])
 }
 
+/// The Instagram accounts Meta listed for a Unified login's system user (one
+/// per client business portfolio) the last time someone connected through it.
+/// Meta's list keeps every account shared in earlier logins, so the next login
+/// connects only the accounts new in the list: the ones shared on Meta's
+/// screen this time (lib/instagram/connect-choice.ts). Account ids only.
+model MetaSystemUserAssets {
+  metaLoginUserId String   @id
+  instagramIds    String[]
+  updatedAt       DateTime @default(now()) @updatedAt
+}
+
 /// What arrived in each signed webhook POST from Meta, for the admin's
 /// Diagnostics: the object, each entry's id, the keys and fields present and
 /// whether the entry was accepted or discarded (and why). No message text and

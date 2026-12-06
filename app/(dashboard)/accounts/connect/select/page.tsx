@@ -5,6 +5,7 @@ import { Alert } from "@/components/ui/alert";
 import { buttonClass } from "@/components/ui/button";
 import { PageHeader } from "@/components/ui/page-header";
 import { prisma } from "@/lib/db/client";
+import { connectionsOf } from "@/lib/instagram/connect-choice";
 import { getI18n } from "@/lib/i18n/server";
 import { connectableWorkspaceLimit, connectionFailureCode } from "@/lib/instagram/connect-accounts";
 import { PENDING_CONNECTION_COOKIE, resolvePendingConnection } from "@/lib/instagram/pending-connection";
@@ -16,7 +17,8 @@ import { requiring } from "@/lib/meta/permission-errors";
  * ticks the ones to connect, and only those are connected
  * (app/api/instagram/connect/select). Meta's list can hold more than was
  * ticked on its screen, because it has every account assigned to the client
- * business's system user (lib/instagram/pending-connection.ts).
+ * business's system user (lib/instagram/pending-connection.ts). Accounts
+ * connected to another workspace are left out: one client never sees another's.
  */
 export default async function SelectInstagramAccountsPage({
   searchParams,
@@ -43,18 +45,13 @@ export default async function SelectInstagramAccountsPage({
   const accountLimit = await connectableWorkspaceLimit(pending.workspaceId);
   if (accountLimit === false) redirect("/accounts?instagram=forbidden");
 
-  const [known, connectedCount] = await Promise.all([
-    prisma.instagramAccount.findMany({
-      where: { instagramId: { in: granted.map((account) => account.id) } },
-      select: { instagramId: true, workspaceId: true, provider: true },
-    }),
-    prisma.instagramAccount.count({ where: { workspaceId: pending.workspaceId } }),
-  ]);
-  const stateOf = (id: string) => {
-    const row = known.find((account) => account.instagramId === id);
-    if (!row) return "new" as const;
-    return row.workspaceId === pending.workspaceId && row.provider === "META" ? ("here" as const) : ("elsewhere" as const);
-  };
+  const { here, elsewhere } = await connectionsOf(
+    pending.workspaceId,
+    granted.map((account) => account.id)
+  );
+  const offered = granted.filter((account) => !elsewhere.has(account.id));
+  if (!offered.length) redirect("/accounts?instagram=already_connected");
+  const connectedCount = await prisma.instagramAccount.count({ where: { workspaceId: pending.workspaceId } });
   const { none } = await searchParams;
 
   return (
@@ -75,22 +72,16 @@ export default async function SelectInstagramAccountsPage({
             {t("Instagram accounts")}
           </h2>
           <div role="group" aria-labelledby="accounts-title" className="grid gap-2">
-            {granted.map((account) => {
-              const state = stateOf(account.id);
-              const description =
-                state === "here"
-                  ? t("Already connected here. Keep it ticked to renew its access.")
-                  : state === "elsewhere"
-                    ? t("Connected to another workspace. Disconnect it there first.")
-                    : null;
+            {offered.map((account) => {
+              const connectedHere = here.has(account.id);
+              const description = connectedHere ? t("Already connected here. Keep it ticked to renew its access.") : null;
               return (
                 <label key={account.id} className="choice">
                   <input
                     type="checkbox"
                     name="account"
                     value={account.id}
-                    defaultChecked={state === "here"}
-                    disabled={state === "elsewhere"}
+                    defaultChecked={connectedHere}
                     aria-describedby={description ? `account-${account.id}-desc` : undefined}
                     className="choice-mark"
                   />
