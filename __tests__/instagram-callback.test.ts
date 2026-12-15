@@ -11,7 +11,9 @@ const { mockPrisma, mockExchange } = vi.hoisted(() => ({
       updateMany: vi.fn(),
       create: vi.fn(),
       count: vi.fn(),
+      findMany: vi.fn(),
     },
+    metaSystemUserAssets: { findUnique: vi.fn(), upsert: vi.fn() },
     operationalEvent: { create: vi.fn() },
   },
   mockExchange: vi.fn(),
@@ -71,6 +73,11 @@ beforeEach(() => {
     return data;
   });
   mockPrisma.instagramAccount.findUnique.mockResolvedValue(null);
+  // No account of Meta's list is connected anywhere, unless a test says so.
+  mockPrisma.instagramAccount.findMany.mockResolvedValue([]);
+  // No earlier login through this portfolio, unless a test says so.
+  mockPrisma.metaSystemUserAssets.findUnique.mockResolvedValue(null);
+  mockPrisma.metaSystemUserAssets.upsert.mockResolvedValue({});
   mockPrisma.operationalEvent.create.mockResolvedValue({});
 });
 afterEach(() => vi.unstubAllEnvs());
@@ -146,7 +153,7 @@ describe("Instagram OAuth callback", () => {
     expect(response.cookies.get(PENDING_CONNECTION_COOKIE)).toBeUndefined();
   });
 
-  it("several accounts in a Unified login: connects none and asks which ones (Meta's list can hold more than was ticked)", async () => {
+  it("several accounts and no earlier list for this portfolio: connects none and asks which ones (Meta's list can hold more than was ticked)", async () => {
     vi.stubEnv("META_LOGIN_CONFIG_ID", "config");
     vi.stubEnv("META_APP_ID", "app");
     vi.stubEnv("FACEBOOK_APP_SECRET", "secret");
@@ -172,6 +179,58 @@ describe("Instagram OAuth callback", () => {
       tokenExpiresAt: 1_900_000_000 * 1000,
       metaLoginUserId: "122000000000001",
     });
+    // Meta's list is kept for the next login through this portfolio.
+    expect(mockPrisma.metaSystemUserAssets.upsert).toHaveBeenCalledWith({
+      where: { metaLoginUserId: "122000000000001" },
+      create: { metaLoginUserId: "122000000000001", instagramIds: ["ig1", "ig2", "ig3"] },
+      update: { instagramIds: ["ig1", "ig2", "ig3"] },
+    });
+  });
+
+  it("several accounts with an earlier list: connects at once only the one shared this time, without asking", async () => {
+    vi.stubEnv("META_LOGIN_CONFIG_ID", "config");
+    vi.stubEnv("META_APP_ID", "app");
+    vi.stubEnv("FACEBOOK_APP_SECRET", "secret");
+    mockExchange.mockResolvedValue({ accessToken: "suat", userId: "" });
+    // ig1 and ig3 were shared in an earlier login ("Compartilhado anteriormente").
+    mockPrisma.metaSystemUserAssets.findUnique.mockResolvedValue({ metaLoginUserId: "122000000000001", instagramIds: ["ig1", "ig3"] });
+    respond({ data: { expires_at: 0, user_id: "122000000000001" } });
+    respond({ data: [{ id: "ig1" }, { id: "ig2" }, { id: "ig3" }] });
+    respond({ id: "ig2", username: "two" });
+    respond({ success: true });
+    respond(CONFIRMED);
+
+    const response = await callback();
+
+    expect(response.headers.get("location")).toBe("https://app.test/accounts?instagram=connected");
+    expect(workspaceAccounts).toEqual(["ig2"]);
+    expect(urls().some((url) => /\/ig[13][?/]/.test(url))).toBe(false);
+    expect(response.cookies.get(PENDING_CONNECTION_COOKIE)).toBeUndefined();
+  });
+
+  it("an account connected to another workspace is never connected or offered by another client's login", async () => {
+    vi.stubEnv("META_LOGIN_CONFIG_ID", "config");
+    vi.stubEnv("META_APP_ID", "app");
+    vi.stubEnv("FACEBOOK_APP_SECRET", "secret");
+    mockExchange.mockResolvedValue({ accessToken: "suat", userId: "" });
+    mockPrisma.instagramAccount.findMany.mockResolvedValue([{ instagramId: "ig_other", workspaceId: "another-client", provider: "META" }]);
+    mockPrisma.metaSystemUserAssets.findUnique.mockResolvedValue({ metaLoginUserId: "122000000000001", instagramIds: [] });
+    respond({ data: { expires_at: 0, user_id: "122000000000001" } });
+    respond({ data: [{ id: "ig_other" }, { id: "ig_mine" }] });
+    respond({ id: "ig_mine", username: "mine" });
+    respond({ success: true });
+    respond(CONFIRMED);
+
+    expect((await callback()).headers.get("location")).toBe("https://app.test/accounts?instagram=connected");
+    expect(workspaceAccounts).toEqual(["ig_mine"]);
+    expect(urls().some((url) => url.includes("ig_other"))).toBe(false);
+
+    // Only another client's account in Meta's list: nothing to connect.
+    fetchMock.mockReset();
+    respond({ data: { expires_at: 0, user_id: "122000000000001" } });
+    respond({ data: [{ id: "ig_other" }] });
+    expect((await callback()).headers.get("location")).toBe("https://app.test/accounts?instagram=already_connected");
+    expect(urls()).toHaveLength(2);
   });
 
   it("moves an existing Instagram Login account to Unified login when it reconnects", async () => {

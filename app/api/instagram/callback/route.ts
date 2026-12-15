@@ -8,6 +8,12 @@ import {
   connectionFailureCode,
   type MetaGrant,
 } from "@/lib/instagram/connect-accounts";
+import {
+  chooseAccountsToConnect,
+  connectionsOf,
+  previouslyListedFor,
+  rememberListed,
+} from "@/lib/instagram/connect-choice";
 import { pendingConnectionCookie, sealPendingConnection } from "@/lib/instagram/pending-connection";
 import {
   getAssignedInstagramAccounts,
@@ -34,9 +40,10 @@ import { canManageWorkspace } from "@/lib/workspace-access";
  *   already_connected   the account belongs to another workspace
  *   failed              anything else (the detail goes to the admin's Diagnostics)
  *   connected           done (&webhooks=off if Meta refused the notifications)
- * A Unified login that granted several accounts goes to
- * /accounts/connect/select instead, where the person picks which ones to
- * connect (app/api/instagram/connect/select ends with the same codes).
+ * A Unified login connects the accounts shared on Meta's screen this time when
+ * it can tell them apart (lib/instagram/connect-choice.ts), never another
+ * workspace's; when it cannot, it goes to /accounts/connect/select, where the
+ * person picks (app/api/instagram/connect/select ends with the same codes).
  */
 export async function GET(request: NextRequest) {
   const baseUrl = getBaseUrl();
@@ -123,17 +130,24 @@ async function handleCallback(request: NextRequest, baseUrl: string, back: (quer
       tokenExpiresAt: tokenInfo?.expiresAt ?? null,
       metaLoginUserId: tokenInfo?.userId ?? null,
     };
-    // Every account assigned to the client business's system user: the ones
-    // ticked in this login, but also any granted before (or under "all
+    // Every account shared with the client business's system user: the ones
+    // ticked in this login, but also any shared before (or under "all
     // current and future accounts"). Empty list → no_account; refused for
     // lack of permission → missing_permissions.
-    const accounts = await requiring("business_management", () => getAssignedInstagramAccounts(accessToken));
-    if (accounts.length === 1) {
-      return back(await connectInstagramAccounts(state.workspaceId, accountLimit, grant, [accounts[0].id]));
+    const listed = (await requiring("business_management", () => getAssignedInstagramAccounts(accessToken))).map(
+      (account) => account.id
+    );
+    const { here, elsewhere } = await connectionsOf(state.workspaceId, listed);
+    const previouslyListed = await previouslyListedFor(grant.metaLoginUserId);
+    await rememberListed(grant.metaLoginUserId, listed);
+    const choice = chooseAccountsToConnect({ listed, here, elsewhere, previouslyListed });
+    if (choice.kind === "none") return back("instagram=already_connected");
+    if (choice.kind === "connect") {
+      return back(await connectInstagramAccounts(state.workspaceId, accountLimit, grant, choice.accountIds));
     }
 
-    // Several accounts: the person picks which ones to connect, so an
-    // account nobody chose is never connected (lib/instagram/pending-connection.ts).
+    // Ambiguous: the person picks which ones to connect, so an account nobody
+    // chose is never connected (lib/instagram/pending-connection.ts).
     const response = NextResponse.redirect(`${baseUrl}/accounts/connect/select`);
     response.cookies.set(
       ...pendingConnectionCookie(
