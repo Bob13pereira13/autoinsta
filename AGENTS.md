@@ -33,3 +33,16 @@ rodam juntas por alguns segundos, e a antiga já usa o banco migrado.
 `__tests__/deploy-migrations.test.ts` confere os scripts e recusa `ADD COLUMN ... NOT NULL` sem
 `DEFAULT`; migração que remove ou muda coluna, tabela ou tipo só passa depois de entrar na lista
 revisada desse teste.
+
+# Servidor de produção (Hostinger)
+
+- VPS `179.66.157.91` (`srv2185483.hstgr.cloud`), com Coolify: esta, do autoinsta.
+- VPS `189.24.18.147` (`srv2200569.hstgr.cloud`), na mesma conta: do cardapiosaas. **Numa tarefa do
+  autoinsta, não mexer.**
+
+**Plugin Hostinger** (painel da VPS pela API):
+- Consultas (status, uso, firewall, snapshots, backups) podem sem pedir.
+- Reiniciar, parar, reinstalar o sistema, voltar snapshot ou backup, mudar firewall ou DNS: só com o
+  OK do dono no chat, uma ação de cada vez, e conferindo o IP antes.
+- Senha root não se troca pelo plugin (a senha passaria pelo chat).
+- Renovar ou comprar plano: só o dono.
